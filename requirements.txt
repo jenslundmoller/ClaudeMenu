@@ -1,0 +1,2 @@
+rookiepy
+curl_cffi

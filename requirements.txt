@@ -1,2 +1,5 @@
-rookiepy
-curl_cffi
+# No third-party dependencies.
+#
+# Usage is fetched with the Python standard library (urllib), and GTK,
+# AppIndicator and Notify come from system packages — which is why the venv is
+# created with --system-site-packages.

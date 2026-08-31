@@ -19,17 +19,25 @@ except (ValueError, ImportError):
     from gi.repository import AppIndicator3
 
 from gi.repository import Gtk, Notify, GLib
+import json
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-import rookiepy
-from curl_cffi import requests
+# Usage is read with Claude Code's own OAuth token, against the same endpoint the
+# CLI itself uses. An earlier version replayed the browser's claude.ai session
+# cookie instead; to the server that looks like a stolen session, and it responds
+# by revoking every session on the account.
+CREDENTIALS_PATH = os.path.expanduser("~/.claude/.credentials.json")
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+OAUTH_BETA = "oauth-2025-04-20"
+USER_AGENT = "claude-usage-tray/1.0 (+https://github.com/jenslundmoller/ClaudeMenu)"
 
-COOKIE_NAMES = ("sessionKey", "__Secure-next-auth.session-token")
 REFRESH_INTERVAL = 300  # seconds (5 minutes)
 NOTIFY_THRESHOLD = 80  # percent
 
@@ -80,42 +88,49 @@ class ClaudeUsageTray:
         menu.show_all()
         self.indicator.set_menu(menu)
 
-    # ── Cookie extraction ──────────────────────────────────────────
+    # ── Credentials ────────────────────────────────────────────────
 
     @staticmethod
-    def _get_cookie():
-        """Extract Claude session cookie from Brave (or Chrome/Firefox fallback)."""
-        for browser in ("brave", "chrome", "firefox"):
-            try:
-                loader = getattr(rookiepy, browser)
-                for c in loader(["claude.ai"]):
-                    if c["name"] in COOKIE_NAMES:
-                        return c["name"], c["value"]
-            except Exception:
-                continue
-        return None, None
+    def _get_token():
+        """Read Claude Code's OAuth access token from its credentials file.
+
+        Deliberately read-only. The refresh token rotates on use, so renewing it
+        here would invalidate the copy Claude Code holds and force it to log in
+        again. An expired token is reported as missing instead, and picked up on
+        a later poll once the CLI has renewed it.
+        """
+        try:
+            with open(CREDENTIALS_PATH) as f:
+                oauth = json.load(f).get("claudeAiOauth") or {}
+        except (OSError, ValueError):
+            return None
+
+        token = oauth.get("accessToken")
+        expires_at = oauth.get("expiresAt")  # epoch milliseconds
+        if not token:
+            return None
+        if expires_at and expires_at / 1000 <= time.time():
+            return None
+        return token
 
     # ── API calls ──────────────────────────────────────────────────
 
     def _fetch_usage(self):
-        name, val = self._get_cookie()
-        if not name:
+        token = self._get_token()
+        if not token:
             return None
 
-        s = requests.Session(impersonate="chrome120")
-        s.cookies.set(name, val, domain="claude.ai")
-
-        resp = s.get("https://claude.ai/api/organizations", timeout=10)
-        resp.raise_for_status()
-        orgs = resp.json()
-        org_id = orgs[0].get("uuid") or orgs[0].get("id")
-
-        resp = s.get(
-            f"https://claude.ai/api/organizations/{org_id}/usage",
-            timeout=10,
+        req = urllib.request.Request(
+            USAGE_URL,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "anthropic-beta": OAUTH_BETA,
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+            },
         )
-        resp.raise_for_status()
-        return resp.json()
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.load(resp)
 
     # ── Display helpers ────────────────────────────────────────────
 
@@ -147,7 +162,7 @@ class ClaudeUsageTray:
             GLib.idle_add(self.indicator.set_label, "CC: ?", "CC: 100%")
             GLib.idle_add(
                 self.five_hour_item.set_label,
-                "5-timers vindue: login krævet",
+                "5-timers vindue: kør /login i Claude Code",
             )
             GLib.idle_add(
                 self.seven_day_item.set_label,
